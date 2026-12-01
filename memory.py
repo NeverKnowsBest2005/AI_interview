@@ -1,43 +1,58 @@
-"""会话记忆：用 SQLite 做持久化。
+"""分层记忆：SQLite 持久化，供 agent 每次请求时装配上下文。
 
-一次记忆由两张表组成：
+一张库里有四张表，分三层使用：
 
-    sessions                        messages
-    id        会话 id（前端生成）     id         自增主键
-    title     首轮问题截断后的标题     session_id 属于哪个会话
-    created_at / updated_at         role       user / assistant / system
-    turns     轮数（只增不减）         content    正文
-                                    reasoning  思考过程（可选）
-                                    created_at 写入时间
+    L2  近期对话     messages       一轮一轮的原文（user / assistant / system）
+    L1  项目状态     memory_store    当前面试/项目的进展：决定、待办、未解决问题
+    L0  长期事实     memory_store    跨会话稳定的信息：身份、偏好、目标、技能
+        知识页       wiki_pages      可复用的知识（方法论、结论、模板），按 path 索引
+
+    sessions 只记录会话本身（标题、轮数、最后活跃时间）。
 
 几条设计取舍：
 
-- 消息只追加、不因为超过上限而删除；`history()` 每次只取最近
-  MAX_HISTORY_MESSAGES 条交给模型快照，历史本身完整留在库里。
-- 取出来的历史会去掉开头不完整的 assistant，保证交给模型的是
-  “一整轮一整轮”的对话。
-- SQLite 是单写多读：这里用一个连接 + 进程内锁把写串行化，
-  再开 WAL 让读不阻塞写，够这个体量的应用用，也不必引入额外依赖。
-- 数据库默认落在 <项目根>/data/memory.db，可用环境变量
-  MEMORY_DB_PATH 覆盖（测试时指到临时文件就很方便）。
+- 消息只追加，不因为超过上限而删除；`history()` 每次只取最近
+  MAX_HISTORY_MESSAGES 条交给模型，历史本身完整留在库里。
+- 长期事实和项目状态进 `memory_store`，用 scope 区分（user / project），
+  用 kind 区分语义（fact / preference / profile / state / decision / todo /
+  open_question），检索时 scope 过滤、kind 只是标签。
+- 写入做去重：同 scope、同 kind、同内容的记忆只更新时间和重要度，不重复记。
+- wiki 页面用"新页取代旧页"的方式演进（superseded_by + visible=0），
+  旧的还留在库里可追溯，检索和注入只看 visible=1 的。
+- 检索是混合的：词法 BM25 + 字符三元组向量余弦，用 RRF 融合两个排名。
+  中文没有空格，tokenizer 用字 + 二元组；向量用特征哈希，不引入额外依赖。
+- 上下文按预算裁剪（默认 L0 2500 / L1 1500 / wiki 1200 / L2 1000 字符），
+  每段单独截断，保证注入的 system prompt 不会无限膨胀。
+- SQLite 单写多读：一个连接 + 进程内锁把写串行化，WAL 让读不阻塞写。
+- 数据库默认落在 <项目根>/data/memory.db，可用环境变量 MEMORY_DB_PATH 覆盖。
 """
 
+import math
 import os
+import re
 import sqlite3
 import threading
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Iterable
 
 # 一次会话最多把多少条历史交给模型（user / assistant 各算一条，40 条 = 20 轮）
 MAX_HISTORY_MESSAGES = 40
 
-# 表结构版本，存在 SQLite 的 PRAGMA user_version 里；以后改表结构时 +1 并加迁移
-SCHEMA_VERSION = 1
+# 表结构版本，存在 SQLite 的 PRAGMA user_version 里；改表结构时 +1 并加迁移
+SCHEMA_VERSION = 2
+
+# 各层注入 system prompt 的字符预算
+CONTEXT_BUDGETS = {"L0": 2500, "L1": 1500, "wiki": 1200, "L2": 1000}
+
+MEMORY_SCOPES = ("user", "project")
+MEMORY_KINDS = ("fact", "preference", "profile", "state", "decision", "todo", "open_question")
 
 _PROJECT_ROOT = Path(__file__).resolve().parent
 DEFAULT_DB_PATH = _PROJECT_ROOT / "data" / "memory.db"
 
-_SCHEMA = """
+_V1_SCHEMA = """
 CREATE TABLE IF NOT EXISTS sessions (
     id         TEXT PRIMARY KEY,
     title      TEXT NOT NULL DEFAULT '',
@@ -56,6 +71,39 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages (session_id, id);
+"""
+
+_V2_SCHEMA = """
+CREATE TABLE IF NOT EXISTS memory_store (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    scope      TEXT NOT NULL CHECK (scope IN ('user', 'project')),
+    kind       TEXT NOT NULL,
+    content    TEXT NOT NULL,
+    tags       TEXT NOT NULL DEFAULT '',
+    source     TEXT NOT NULL DEFAULT '',
+    importance INTEGER NOT NULL DEFAULT 3,
+    session_id TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_memory_scope ON memory_store (scope, updated_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_dedupe ON memory_store (scope, kind, content);
+
+CREATE TABLE IF NOT EXISTS wiki_pages (
+    path          TEXT PRIMARY KEY,
+    kind          TEXT NOT NULL DEFAULT 'topic',
+    title         TEXT NOT NULL DEFAULT '',
+    description   TEXT NOT NULL DEFAULT '',
+    body          TEXT NOT NULL DEFAULT '',
+    source        TEXT NOT NULL DEFAULT '',
+    superseded_by TEXT NOT NULL DEFAULT '',
+    visible       INTEGER NOT NULL DEFAULT 1,
+    created_at    TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_wiki_kind ON wiki_pages (kind, visible);
 """
 
 
@@ -77,8 +125,104 @@ def _short_title(text: str, length: int = 30) -> str:
     return title if len(title) <= length else title[: length - 1] + "…"
 
 
+def _clean(text: Any, limit: int = 2000) -> str:
+    """记忆正文压成一行、去掉多余空白，超长截断。"""
+    value = " ".join(str(text or "").split())
+    return value if len(value) <= limit else value[: limit - 1] + "…"
+
+
+# ---------------------------------------------------------------- 检索基础
+
+
+_LATIN = re.compile(r"[a-z0-9_+#./-]+|[一-鿿]+")
+
+
+def tokenize(text: str) -> list[str]:
+    """英文按词、中文按字 + 二元组切分，够 BM25 用了。"""
+    lowered = (text or "").lower()
+    tokens: list[str] = []
+    for match in _LATIN.finditer(lowered):
+        chunk = match.group(0)
+        if chunk[0].isascii():
+            tokens.append(chunk)
+        else:
+            tokens.extend(chunk)
+            tokens.extend(chunk[i : i + 2] for i in range(len(chunk) - 1))
+    return tokens
+
+
+_VEC_DIM = 256
+
+
+def _vectorize(text: str) -> list[float]:
+    """特征哈希：把 token 映射到 256 维，自带归一化。"""
+    vec = [0.0] * _VEC_DIM
+    for token in tokenize(text):
+        vec[zlib.crc32(token.encode("utf-8")) % _VEC_DIM] += 1.0
+    norm = math.sqrt(sum(value * value for value in vec))
+    return [value / norm for value in vec] if norm else vec
+
+
+def _cosine(left: list[float], right: list[float]) -> float:
+    return sum(a * b for a, b in zip(left, right))
+
+
+class _BM25:
+    """极简 BM25，语料是几条到几千条记忆，直接算就行。"""
+
+    def __init__(self, docs: list[list[str]], k1: float = 1.5, b: float = 0.75) -> None:
+        self.docs = docs
+        self.k1, self.b = k1, b
+        self.total = len(docs)
+        self.avgdl = sum(len(doc) for doc in docs) / self.total if self.total else 0.0
+        df: dict[str, int] = {}
+        for doc in docs:
+            for token in set(doc):
+                df[token] = df.get(token, 0) + 1
+        self.idf = {
+            token: math.log(1 + (self.total - count + 0.5) / (count + 0.5))
+            for token, count in df.items()
+        }
+
+    def scores(self, query: str) -> list[float]:
+        tokens = tokenize(query)
+        result = []
+        for doc in self.docs:
+            length = len(doc)
+            counts: dict[str, int] = {}
+            for token in doc:
+                counts[token] = counts.get(token, 0) + 1
+            score = 0.0
+            for token in tokens:
+                tf = counts.get(token, 0)
+                if not tf:
+                    continue
+                denom = tf + self.k1 * (1 - self.b + self.b * length / (self.avgdl or 1))
+                score += self.idf.get(token, 0.0) * tf * (self.k1 + 1) / denom
+            result.append(score)
+        return result
+
+
+def _rrf(rankings: Iterable[list[int]], *, k: int = 60) -> dict[int, float]:
+    """Reciprocal Rank Fusion：多个排名融合成一个分数，不依赖分值量纲。"""
+    fused: dict[int, float] = {}
+    for ranking in rankings:
+        for rank, index in enumerate(ranking, start=1):
+            fused[index] = fused.get(index, 0.0) + 1.0 / (k + rank)
+    return fused
+
+
+def _rank(scores: list[float]) -> list[int]:
+    order = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
+    # 只保留有信号（分数 > 0）的，避免把不相关的东西也排进来
+    return [index for index in order if scores[index] > 0]
+
+
+# ---------------------------------------------------------------- 存储
+
+
 class MemoryStore:
-    """会话记忆的 SQLite 实现，接口和之前的内存版保持一致。"""
+    """分层记忆的 SQLite 实现。会话历史接口与 v1 保持一致。"""
 
     def __init__(self, path: str | os.PathLike[str] | None = None) -> None:
         self.path = resolve_db_path(path)
@@ -102,12 +246,15 @@ class MemoryStore:
             version = self._conn.execute("PRAGMA user_version").fetchone()[0]
             if version >= SCHEMA_VERSION:
                 return
-            self._conn.executescript(_SCHEMA)
+            if version < 1:
+                self._conn.executescript(_V1_SCHEMA)
+            if version < 2:
+                self._conn.executescript(_V2_SCHEMA)
             # PRAGMA 不能参数化；SCHEMA_VERSION 是模块内常量，不存在注入
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             self._conn.commit()
 
-    # ---------- 写 ----------
+    # ---------- 会话：写 ----------
 
     def _ensure_session(self, session_id: str, title: str, now: str) -> None:
         self._conn.execute(
@@ -153,10 +300,10 @@ class MemoryStore:
             self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         return deleted
 
-    # ---------- 读 ----------
+    # ---------- 会话：读 ----------
 
     def history(self, session_id: str, limit: int = MAX_HISTORY_MESSAGES) -> list[dict]:
-        """取最近若干条消息，按时间正序返回；保证从 user 开始、以 assistant 结束。"""
+        """取最近若干条消息，按时间正序返回；保证从 user 开始。"""
         limit = max(2, int(limit))
         with self._lock:
             rows = self._conn.execute(
@@ -197,6 +344,335 @@ class MemoryStore:
                 (max(1, int(limit)),),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    # ---------- L0 / L1：记忆条目 ----------
+
+    def add_memory(
+        self,
+        scope: str,
+        kind: str,
+        content: str,
+        *,
+        tags: str = "",
+        source: str = "",
+        importance: int = 3,
+        session_id: str = "",
+    ) -> dict:
+        """新增一条记忆；同 scope + kind + 内容视为同一条，只刷新时间。"""
+        if scope not in MEMORY_SCOPES:
+            raise ValueError(f"unknown scope: {scope}")
+        if kind not in MEMORY_KINDS:
+            raise ValueError(f"unknown kind: {kind}")
+        text = _clean(content, 500)
+        if not text:
+            raise ValueError("content is empty")
+
+        now = _now()
+        importance = max(1, min(5, int(importance or 3)))
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT id FROM memory_store WHERE scope = ? AND kind = ? AND content = ?",
+                (scope, kind, text),
+            ).fetchone()
+            if row:
+                self._conn.execute(
+                    "UPDATE memory_store SET updated_at = ?, importance = MAX(importance, ?) WHERE id = ?",
+                    (now, importance, row["id"]),
+                )
+                memory_id = row["id"]
+            else:
+                cursor = self._conn.execute(
+                    "INSERT INTO memory_store "
+                    "(scope, kind, content, tags, source, importance, session_id, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (scope, kind, text, _clean(tags, 200), _clean(source, 100), importance, session_id, now, now),
+                )
+                memory_id = int(cursor.lastrowid)
+        return self.get_memory(memory_id)  # type: ignore[return-value]
+
+    def get_memory(self, memory_id: int) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM memory_store WHERE id = ?", (int(memory_id),)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def update_memory(
+        self,
+        memory_id: int,
+        *,
+        content: str | None = None,
+        tags: str | None = None,
+        importance: int | None = None,
+    ) -> dict | None:
+        fields: list[str] = []
+        values: list[Any] = []
+        if content is not None:
+            text = _clean(content, 500)
+            if not text:
+                raise ValueError("content is empty")
+            fields.append("content = ?")
+            values.append(text)
+        if tags is not None:
+            fields.append("tags = ?")
+            values.append(_clean(tags, 200))
+        if importance is not None:
+            fields.append("importance = ?")
+            values.append(max(1, min(5, int(importance))))
+        if not fields:
+            return self.get_memory(memory_id)
+
+        fields.append("updated_at = ?")
+        values.append(_now())
+        values.append(int(memory_id))
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                f"UPDATE memory_store SET {', '.join(fields)} WHERE id = ?", values
+            )
+            if cursor.rowcount == 0:
+                return None
+        return self.get_memory(memory_id)
+
+    def delete_memory(self, memory_id: int) -> bool:
+        with self._lock, self._conn:
+            cursor = self._conn.execute("DELETE FROM memory_store WHERE id = ?", (int(memory_id),))
+        return cursor.rowcount > 0
+
+    def list_memories(
+        self,
+        scope: str | None = None,
+        kind: str | None = None,
+        limit: int = 100,
+    ) -> list[dict]:
+        sql = "SELECT * FROM memory_store"
+        clauses: list[str] = []
+        params: list[Any] = []
+        if scope:
+            clauses.append("scope = ?")
+            params.append(scope)
+        if kind:
+            clauses.append("kind = ?")
+            params.append(kind)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY importance DESC, updated_at DESC, id DESC LIMIT ?"
+        params.append(max(1, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def stats(self) -> dict:
+        """各层条数，测试和 /api/memory/stats 用。"""
+        with self._lock:
+            memories = self._conn.execute(
+                "SELECT scope, kind, COUNT(*) AS n FROM memory_store GROUP BY scope, kind"
+            ).fetchall()
+            wiki = self._conn.execute(
+                "SELECT COUNT(*) AS n FROM wiki_pages WHERE visible = 1"
+            ).fetchone()["n"]
+            total = self._conn.execute("SELECT COUNT(*) AS n FROM memory_store").fetchone()["n"]
+            sessions = self._conn.execute("SELECT COUNT(*) AS n FROM sessions").fetchone()["n"]
+            messages = self._conn.execute("SELECT COUNT(*) AS n FROM messages").fetchone()["n"]
+        return {
+            "sessions": sessions,
+            "messages": messages,
+            "memories": total,
+            "wiki_visible": wiki,
+            # JSON 的 key 只能是字符串，元组键会让 FastAPI 序列化时炸 unhashable list
+            "by_scope": {f"{row['scope']}/{row['kind']}": row["n"] for row in memories},
+        }
+
+    # ---------- 知识页 ----------
+
+    def upsert_wiki(
+        self,
+        path: str,
+        *,
+        kind: str = "topic",
+        title: str = "",
+        description: str = "",
+        body: str = "",
+        source: str = "",
+        supersedes: str = "",
+    ) -> dict:
+        """写一页 wiki；传 supersedes 时把旧页标成不可见并指向新页。"""
+        key = _clean(path, 200)
+        if not key:
+            raise ValueError("wiki path is empty")
+
+        now = _now()
+        with self._lock, self._conn:
+            if supersedes:
+                self._conn.execute(
+                    "UPDATE wiki_pages SET visible = 0, superseded_by = ?, updated_at = ? "
+                    "WHERE path = ? AND path != ?",
+                    (key, now, _clean(supersedes, 200), key),
+                )
+            self._conn.execute(
+                "INSERT INTO wiki_pages "
+                "(path, kind, title, description, body, source, superseded_by, visible, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, '', 1, ?, ?) "
+                "ON CONFLICT(path) DO UPDATE SET "
+                "  kind = excluded.kind, title = excluded.title, description = excluded.description, "
+                "  body = excluded.body, source = excluded.source, visible = 1, "
+                "  superseded_by = '', updated_at = excluded.updated_at",
+                (
+                    key,
+                    _clean(kind, 40) or "topic",
+                    _clean(title, 120),
+                    _clean(description, 300),
+                    str(body or ""),
+                    _clean(source, 100),
+                    now,
+                    now,
+                ),
+            )
+        return self.get_wiki(key)  # type: ignore[return-value]
+
+    def get_wiki(self, path: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM wiki_pages WHERE path = ?", (path,)).fetchone()
+        return dict(row) if row else None
+
+    def list_wiki(self, kind: str | None = None, visible_only: bool = True, limit: int = 100) -> list[dict]:
+        sql = "SELECT * FROM wiki_pages"
+        clauses: list[str] = []
+        params: list[Any] = []
+        if visible_only:
+            clauses.append("visible = 1")
+        if kind:
+            clauses.append("kind = ?")
+            params.append(kind)
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY updated_at DESC, path LIMIT ?"
+        params.append(max(1, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        return [dict(row) for row in rows]
+
+    # ---------- 检索 ----------
+
+    def search_memories(self, query: str, *, scope: str | None = None, limit: int = 10) -> list[dict]:
+        rows = self.list_memories(scope=scope, limit=1000)
+        if not rows:
+            return []
+        texts = [f"{row['kind']} {row['tags']} {row['content']}" for row in rows]
+        bm25 = _BM25([tokenize(text) for text in texts]).scores(query)
+        dense = [_cosine(_vectorize(query), _vectorize(text)) for text in texts]
+        fused = _rrf([_rank(bm25), _rank(dense)])
+        ordered = sorted(fused.items(), key=lambda pair: pair[1], reverse=True)[: max(1, limit)]
+        results = []
+        for index, score in ordered:
+            item = dict(rows[index])
+            item["score"] = round(score, 6)
+            results.append(item)
+        return results
+
+    def search_wiki(self, query: str, *, limit: int = 6) -> list[dict]:
+        rows = self.list_wiki(visible_only=True, limit=1000)
+        if not rows:
+            return []
+        texts = [f"{row['path']} {row['title']} {row['description']} {row['body']}" for row in rows]
+        bm25 = _BM25([tokenize(text) for text in texts]).scores(query)
+        dense = [_cosine(_vectorize(query), _vectorize(text)) for text in texts]
+        fused = _rrf([_rank(bm25), _rank(dense)])
+        ordered = sorted(fused.items(), key=lambda pair: pair[1], reverse=True)[: max(1, limit)]
+        results = []
+        for index, score in ordered:
+            item = dict(rows[index])
+            item["score"] = round(score, 6)
+            results.append(item)
+        return results
+
+    # ---------- 装配上下文 ----------
+
+    @staticmethod
+    def _fit(lines: list[str], budget: int) -> list[str]:
+        """按字符预算裁剪一段，单行超长就硬截断。"""
+        kept: list[str] = []
+        used = 0
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            cost = len(line) + 1
+            if used + cost > budget:
+                if not kept:
+                    kept.append(line[: max(0, budget - 1)] + "…")
+                break
+            kept.append(line)
+            used += cost
+        return kept
+
+    def build_context(
+        self,
+        session_id: str,
+        query: str,
+        *,
+        budgets: dict[str, int] | None = None,
+        recent: int = 6,
+    ) -> str:
+        """按 L0 / L1 / wiki / L2 的顺序装配注入用的上下文；没有内容时返回空串。"""
+        limits = dict(CONTEXT_BUDGETS)
+        if budgets:
+            limits.update(budgets)
+
+        query = (query or "").strip()
+        searches = self.search_memories(query, limit=30) if query else self.list_memories(limit=30)
+        by_scope: dict[str, list[dict]] = {"user": [], "project": []}
+        for item in searches:
+            by_scope.setdefault(item["scope"], []).append(item)
+
+        def combine(scope: str, key) -> list[dict]:
+            """检索命中的排前面，预算没用完再按重要度/时间补最近的条目。"""
+            seen: set[int] = set()
+            items: list[dict] = []
+            for item in by_scope.get(scope, []):
+                if item["id"] not in seen:
+                    items.append(item)
+                    seen.add(item["id"])
+            for item in sorted(self.list_memories(scope=scope, limit=100), key=key, reverse=True):
+                if item["id"] not in seen:
+                    items.append(item)
+                    seen.add(item["id"])
+            return items
+
+        sections: list[str] = []
+
+        # L0：跨会话稳定的长期事实，按重要度优先
+        l0_lines = [f"- [{row['kind']}] {row['content']}" for row in combine("user", lambda row: row["importance"])]
+        l0 = self._fit(l0_lines, limits["L0"])
+        if l0:
+            sections.append("【L0 长期事实】\n" + "\n".join(l0))
+
+        # L1：当前项目/面试的进展
+        l1_lines = [f"- [{row['kind']}] {row['content']}" for row in combine("project", lambda row: row["updated_at"])]
+        l1 = self._fit(l1_lines, limits["L1"])
+        if l1:
+            sections.append("【L1 项目状态】\n" + "\n".join(l1))
+
+        # 知识页：可复用的结论/方法论，先给标题和摘要
+        wiki = self.search_wiki(query, limit=4) if query else self.list_wiki(limit=4)
+        wiki_lines = []
+        for page in wiki:
+            head = page["title"] or page["path"]
+            desc = page["description"] or _clean(page["body"], 120)
+            wiki_lines.append(f"- 【{page['path']}】{head}：{desc}")
+        wiki_fit = self._fit(wiki_lines, limits["wiki"])
+        if wiki_fit:
+            sections.append("【知识页】\n" + "\n".join(wiki_fit))
+
+        # L2：最近几轮对话，保证上下文连贯
+        l2_lines = [
+            f"- {item['role']}: {_clean(item['content'], 300)}"
+            for item in self.history(session_id, limit=recent)
+        ]
+        l2 = self._fit(l2_lines, limits["L2"])
+        if l2:
+            sections.append("【L2 近期对话】\n" + "\n".join(l2))
+
+        return "\n\n".join(sections)
 
     # ---------- 生命周期 ----------
 

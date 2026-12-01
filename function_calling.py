@@ -1,7 +1,7 @@
 """把 tools_schema/ 里的函数定义接到 tools/ 下的实现上。
 
 对外提供四样东西：
-- TOOL_SCHEMAS     : 三个函数的 JSON Schema，直接塞进 chat.completions 的 tools 参数
+- TOOL_SCHEMAS     : 四个函数的 JSON Schema，直接塞进 chat.completions 的 tools 参数
 - TOOL_REGISTRY    : 工具名 -> 实现函数
 - call_tool()      : 执行一个工具，返回 {"ok": bool, ...}，永远不抛异常
 - dispatch()       : 给模型看的工具结果，永远是一段 JSON 字符串
@@ -19,6 +19,7 @@ from tools.common import MODEL, get_client
 from tools.interview_controller import run as controller_run
 from tools.interview_evaluator import run as evaluator_run
 from tools.interview_planner import run as planner_run
+from tools.reporter_generator import run as reporter_run
 
 SCHEMA_DIR = Path(__file__).resolve().parent / "tools_schema"
 
@@ -41,6 +42,7 @@ TOOL_REGISTRY: dict[str, Callable[..., Awaitable[dict[str, Any]]]] = {
     "interview_planner": planner_run,
     "interview_controller": controller_run,
     "interview_evaluator": evaluator_run,
+    "interview_reporter": reporter_run,
 }
 
 

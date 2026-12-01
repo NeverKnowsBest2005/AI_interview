@@ -3,9 +3,10 @@ from contextlib import asynccontextmanager
 from uuid import uuid4
 
 import anyio
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
 
 from agent import ResetRequest, UserContent, store, stream_answer
 
@@ -81,3 +82,95 @@ def reset(req: ResetRequest):
     """开始新对话：丢掉这个 session 的历史。"""
     store.reset(req.session_id)
     return {"ok": True}
+
+
+# ---------------------------------------------------------------- 记忆（L0 / L1）
+
+
+class MemoryItem(BaseModel):
+    scope: str
+    kind: str
+    content: str
+    tags: str = ""
+    importance: int = 3
+    session_id: str = ""
+
+
+class WikiPage(BaseModel):
+    path: str
+    kind: str = "topic"
+    title: str = ""
+    description: str = ""
+    body: str = ""
+    source: str = ""
+    supersedes: str = ""
+
+
+@app.get("/api/memory")
+def list_memories(scope: str | None = None, kind: str | None = None, limit: int = 100):
+    """看某层记忆里有什么：scope=user 是长期事实，scope=project 是项目状态。"""
+    return {"memories": store.list_memories(scope=scope, kind=kind, limit=limit)}
+
+
+@app.get("/api/memory/search")
+def search_memories(q: str, scope: str | None = None, limit: int = 10):
+    """按问题检索：BM25 + 字符向量融合排序。"""
+    return {"memories": store.search_memories(q, scope=scope, limit=limit)}
+
+
+@app.get("/api/memory/stats")
+def memory_stats():
+    return store.stats()
+
+
+@app.post("/api/memory")
+def add_memory(item: MemoryItem):
+    try:
+        return store.add_memory(
+            item.scope,
+            item.kind,
+            item.content,
+            tags=item.tags,
+            importance=item.importance,
+            session_id=item.session_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/memory/{memory_id}")
+def delete_memory(memory_id: int):
+    if not store.delete_memory(memory_id):
+        raise HTTPException(status_code=404, detail="memory not found")
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------- 知识页（wiki）
+
+
+@app.get("/api/wiki")
+def list_wiki(kind: str | None = None, limit: int = 100):
+    """只返回可见页；被取代的旧页留档用 /api/wiki/{path} 看。"""
+    return {"pages": store.list_wiki(kind=kind, limit=limit)}
+
+
+@app.get("/api/wiki/{path:path}")
+def get_wiki(path: str):
+    page = store.get_wiki(path)
+    if page is None:
+        raise HTTPException(status_code=404, detail="wiki page not found")
+    return page
+
+
+@app.post("/api/wiki")
+def upsert_wiki(page: WikiPage):
+    """写一页知识；传 supersedes 时旧页自动置为不可见。"""
+    return store.upsert_wiki(
+        page.path,
+        kind=page.kind,
+        title=page.title,
+        description=page.description,
+        body=page.body,
+        source=page.source,
+        supersedes=page.supersedes,
+    )

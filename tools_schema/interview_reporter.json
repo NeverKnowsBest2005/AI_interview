@@ -1,0 +1,37 @@
+{
+  "type": "function",
+  "function": {
+    "name": "interview_reporter",
+    "description": "面试结束后生成最终面试报告：各考察维度得分、综合总分、总体评价、优势、亟待提升的方面和改进建议，并附 AI 生成声明",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "position": {
+          "type": "string",
+          "description": "应聘岗位"
+        },
+        "interview_plan": {
+          "type": "string",
+          "description": "面试计划，包含阶段和考察维度/权重，用于对齐报告的评分维度"
+        },
+        "interview_records": {
+          "type": "string",
+          "description": "完整问答记录（含追问），报告的评分和证据都以此为准"
+        },
+        "evaluations": {
+          "type": "string",
+          "description": "逐题评价记录，可为空；有的话报告会和逐题结论保持一致"
+        },
+        "candidate_info": {
+          "type": "string",
+          "description": "候选人简历或背景信息，可为空"
+        }
+      },
+      "required": [
+        "position",
+        "interview_plan",
+        "interview_records"
+      ]
+    }
+  }
+}
