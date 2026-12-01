@@ -2,4 +2,4 @@
 .venv/
 frontend/node_modules
 
-__pycache/
+__pycache__/
