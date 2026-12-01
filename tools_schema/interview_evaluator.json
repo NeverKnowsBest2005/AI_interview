@@ -1,0 +1,30 @@
+{
+  "type": "function",
+  "function": {
+    "name": "interview_evaluator",
+    "description": "对候选人的回答进行结构化评价，提取能力证据",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "question": {
+          "type": "string"
+        },
+        "answer": {
+          "type": "string"
+        },
+        "follow_up_history": {
+          "type": "string"
+        },
+        "evaluation_dimension": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "question",
+        "answer",
+        "follow_up_history",
+        "evaluation_dimension"
+      ]
+    }
+  }
+}

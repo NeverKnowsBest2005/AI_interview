@@ -1,0 +1,30 @@
+{
+  "type": "function",
+  "function": {
+    "name": "interview_planner",
+    "description": "根据岗位要求和候选人简历制定个性化面试计划",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "position": {
+          "type": "string"
+        },
+        "job_requirements": {
+          "type": "string"
+        },
+        "resume": {
+          "type": "string"
+        },
+        "duration": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "position",
+        "job_requirements",
+        "resume",
+        "duration"
+      ]
+    }
+  }
+}

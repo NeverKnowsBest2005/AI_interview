@@ -1,0 +1,38 @@
+{
+  "type": "function",
+  "function": {
+    "name": "interview_controller",
+    "description": "根据当前面试状态和候选人回答决定下一步面试动作",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "interview_plan": {
+          "type": "string"
+        },
+        "current_stage": {
+          "type": "string"
+        },
+        "current_question": {
+          "type": "string"
+        },
+        "candidate_answer": {
+          "type": "string"
+        },
+        "history": {
+          "type": "string"
+        },
+        "remaining_time": {
+          "type": "integer"
+        }
+      },
+      "required": [
+        "interview_plan",
+        "current_stage",
+        "current_question",
+        "candidate_answer",
+        "history",
+        "remaining_time"
+      ]
+    }
+  }
+}
