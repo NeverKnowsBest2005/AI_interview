@@ -1,4 +1,5 @@
 import json
+from contextlib import asynccontextmanager
 from uuid import uuid4
 
 import anyio
@@ -8,7 +9,15 @@ from fastapi.responses import StreamingResponse
 
 from agent import ResetRequest, UserContent, store, stream_answer
 
-app = FastAPI()
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    yield
+    # 退出时关掉 sqlite 连接，让 WAL 正常落盘、不加锁
+    store.close()
+
+
+app = FastAPI(lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -59,6 +68,12 @@ async def get_api(user_content: UserContent):
 def get_history(session_id: str):
     """刷新页面后用它把聊天记录恢复出来。"""
     return {"session_id": session_id, "messages": store.history(session_id)}
+
+
+@app.get("/api/sessions")
+def list_sessions(limit: int = 50):
+    """会话列表：记忆落到 SQLite 之后，重启进程也还能看到之前聊过什么。"""
+    return {"sessions": store.list_sessions(limit=limit)}
 
 
 @app.post("/api/reset")

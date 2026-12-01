@@ -1,5 +1,4 @@
 import os
-import threading
 from typing import AsyncIterator
 
 import anyio
@@ -7,11 +6,10 @@ from openai import AsyncOpenAI
 from dotenv import load_dotenv
 from pydantic import BaseModel
 
+from memory import MAX_HISTORY_MESSAGES, MemoryStore  # noqa: F401  兼容旧引用 agent.MAX_HISTORY_MESSAGES
+
 
 load_dotenv()
-
-# 一次会话最多保留多少条历史消息（user 和 assistant 各算一条，40 条 = 20 轮）
-MAX_HISTORY_MESSAGES = 40
 
 
 class UserContent(BaseModel):
@@ -30,42 +28,9 @@ with open(system_prompt_path, "r", encoding="UTF-8") as f:
     system_prompt = f.read()
 
 
-class ConversationStore:
-    """进程内的会话记忆：session_id -> 消息列表。
-
-    这是最小可用实现，进程重启后历史会清空。要持久化的话，
-    把这几个方法换成读写 SQLite / Redis 即可，上层代码不用动。
-    """
-
-    def __init__(self) -> None:
-        # 请求可能被并发处理，读写都要加锁
-        self._lock = threading.Lock()
-        self._data: dict[str, list[dict]] = {}
-
-    def history(self, session_id: str) -> list[dict]:
-        """返回一份拷贝，避免调用方遍历时被别的请求改掉。"""
-        with self._lock:
-            return list(self._data.get(session_id, []))
-
-    def append_turn(self, session_id: str, user_text: str, assistant_text: str) -> None:
-        # 模型只吐了思考、没吐正文（比如刚连上就被打断），这一轮就不记
-        if not assistant_text:
-            return
-        with self._lock:
-            messages = self._data.setdefault(session_id, [])
-            messages.append({"role": "user", "content": user_text})
-            messages.append({"role": "assistant", "content": assistant_text})
-            # 超出上限就从最旧的开始丢；一轮两条，所以成对丢，不会把 user/assistant 拆散
-            overflow = len(messages) - MAX_HISTORY_MESSAGES
-            if overflow > 0:
-                del messages[:overflow]
-
-    def reset(self, session_id: str) -> None:
-        with self._lock:
-            self._data.pop(session_id, None)
-
-
-store = ConversationStore()
+# 会话记忆：存在 SQLite 里（见 memory.py），进程重启后历史不会丢。
+# 接口和之前的内存版一致：history / append_turn / reset。
+store = MemoryStore()
 
 
 _client = None
@@ -107,6 +72,7 @@ async def stream_answer(session_id: str, content: str) -> AsyncIterator[dict]:
     )
 
     parts: list[str] = []
+    thoughts: list[str] = []
     try:
         async for chunk in response:
             if not chunk.choices:
@@ -117,6 +83,7 @@ async def stream_answer(session_id: str, content: str) -> AsyncIterator[dict]:
 
             reasoning = getattr(delta, "reasoning_content", None)
             if reasoning:
+                thoughts.append(reasoning)
                 yield {"type": "reasoning", "text": reasoning}
 
             if delta.content:
@@ -129,7 +96,8 @@ async def stream_answer(session_id: str, content: str) -> AsyncIterator[dict]:
         # 无论是正常结束、上游报错，还是用户点了“停止”（客户端断开），都会走到这里：
         # 用异步生成器就是为了这一步——同步生成器卡在线程池的 next() 上时关不掉，
         # finally 永远不会执行，用户一停止这一轮对话就丢了。
-        store.append_turn(session_id, content, "".join(parts))
+        # 思考过程也一起存下来，排查“模型当时怎么想的”时有用
+        store.append_turn(session_id, content, "".join(parts), reasoning="".join(thoughts))
 
         # 断开时上游连接也要关掉，别让计费继续跑；用 shield 保证取消过程中也能关
         with anyio.CancelScope(shield=True):

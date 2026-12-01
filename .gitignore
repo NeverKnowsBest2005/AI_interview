@@ -3,3 +3,6 @@
 frontend/node_modules
 
 __pycache__/
+
+# 会话记忆的 SQLite 文件（含 WAL/SHM）
+data/
