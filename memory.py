@@ -41,7 +41,7 @@ from typing import Any, Iterable
 MAX_HISTORY_MESSAGES = 40
 
 # 表结构版本，存在 SQLite 的 PRAGMA user_version 里；改表结构时 +1 并加迁移
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # 各层注入 system prompt 的字符预算
 CONTEXT_BUDGETS = {"L0": 2500, "L1": 1500, "wiki": 1200, "L2": 1000}
@@ -104,6 +104,22 @@ CREATE TABLE IF NOT EXISTS wiki_pages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_wiki_kind ON wiki_pages (kind, visible);
+"""
+
+_V3_SCHEMA = """
+CREATE TABLE IF NOT EXISTS documents (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    filename   TEXT NOT NULL,
+    chars      INTEGER NOT NULL DEFAULT 0,
+    text       TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_documents_session ON documents (session_id, updated_at);
+-- 同一会话同名文件视为“重新上传”，覆盖旧版本
+CREATE UNIQUE INDEX IF NOT EXISTS idx_documents_name ON documents (session_id, filename);
 """
 
 
@@ -250,6 +266,8 @@ class MemoryStore:
                 self._conn.executescript(_V1_SCHEMA)
             if version < 2:
                 self._conn.executescript(_V2_SCHEMA)
+            if version < 3:
+                self._conn.executescript(_V3_SCHEMA)
             # PRAGMA 不能参数化；SCHEMA_VERSION 是模块内常量，不存在注入
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             self._conn.commit()
@@ -292,11 +310,16 @@ class MemoryStore:
             )
 
     def reset(self, session_id: str) -> int:
-        """彻底忘掉一个会话，返回删掉的消息条数。"""
+        """彻底忘掉一个会话，返回删掉的消息条数。
+
+        上传的简历也跟着这个会话一起删；用户点“新对话”本来就换了一个 session_id，
+        旧文档不会泄漏到新会话里。
+        """
         with self._lock, self._conn:
             deleted = self._conn.execute(
                 "DELETE FROM messages WHERE session_id = ?", (session_id,)
             ).rowcount
+            self._conn.execute("DELETE FROM documents WHERE session_id = ?", (session_id,))
             self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         return deleted
 
@@ -473,11 +496,13 @@ class MemoryStore:
             total = self._conn.execute("SELECT COUNT(*) AS n FROM memory_store").fetchone()["n"]
             sessions = self._conn.execute("SELECT COUNT(*) AS n FROM sessions").fetchone()["n"]
             messages = self._conn.execute("SELECT COUNT(*) AS n FROM messages").fetchone()["n"]
+            documents = self._conn.execute("SELECT COUNT(*) AS n FROM documents").fetchone()["n"]
         return {
             "sessions": sessions,
             "messages": messages,
             "memories": total,
             "wiki_visible": wiki,
+            "documents": documents,
             # JSON 的 key 只能是字符串，元组键会让 FastAPI 序列化时炸 unhashable list
             "by_scope": {f"{row['scope']}/{row['kind']}": row["n"] for row in memories},
         }
@@ -550,6 +575,79 @@ class MemoryStore:
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
         return [dict(row) for row in rows]
+
+    # ---------- 上传文档 ----------
+
+    def add_document(self, session_id: str, filename: str, text: str) -> dict:
+        """存一份解析好的文档；同一会话同名文件视为重新上传，直接覆盖。
+
+        返回不含全文的摘要（列表接口长这样），全文只在注入和详情接口里用。
+        """
+        key = _clean(filename, 200) or "document"
+        body = str(text or "").strip()
+        if not body:
+            raise ValueError("document text is empty")
+
+        now = _now()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO documents (session_id, filename, chars, text, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(session_id, filename) DO UPDATE SET "
+                "  chars = excluded.chars, text = excluded.text, updated_at = excluded.updated_at",
+                (session_id, key, len(body), body, now, now),
+            )
+            row = self._conn.execute(
+                "SELECT id FROM documents WHERE session_id = ? AND filename = ?",
+                (session_id, key),
+            ).fetchone()
+            return self._document_summary(int(row["id"]))
+
+    def _document_summary(self, document_id: int) -> dict:
+        row = self._conn.execute(
+            "SELECT id, session_id, filename, chars, created_at, updated_at, "
+            "substr(text, 1, 160) AS preview FROM documents WHERE id = ?",
+            (document_id,),
+        ).fetchone()
+        return dict(row)
+
+    def list_documents(self, session_id: str, limit: int = 20) -> list[dict]:
+        """只返回摘要和 preview，简历全文有几十 KB，列表接口没必要带。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, session_id, filename, chars, created_at, updated_at, "
+                "substr(text, 1, 160) AS preview FROM documents "
+                "WHERE session_id = ? ORDER BY updated_at DESC, id DESC LIMIT ?",
+                (session_id, max(1, int(limit))),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_document(self, document_id: int) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM documents WHERE id = ?", (document_id,)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def delete_document(self, document_id: int) -> bool:
+        with self._lock, self._conn:
+            deleted = self._conn.execute(
+                "DELETE FROM documents WHERE id = ?", (document_id,)
+            ).rowcount
+        return deleted > 0
+
+    def documents_text(
+        self, session_id: str, *, limit: int = 3, per_doc: int = 4000, total: int = 12000
+    ) -> str:
+        """拼出注入 system prompt 的文档正文：最近的几份、每份截断、总量再截断。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT filename, text FROM documents WHERE session_id = ? "
+                "ORDER BY updated_at DESC, id DESC LIMIT ?",
+                (session_id, max(1, int(limit))),
+            ).fetchall()
+        blocks = [f"【{row['filename']}】\n{row['text'][:per_doc]}" for row in rows]
+        return "\n\n".join(blocks)[:total]
 
     # ---------- 检索 ----------
 

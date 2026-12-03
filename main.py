@@ -3,12 +3,13 @@ from contextlib import asynccontextmanager
 from uuid import uuid4
 
 import anyio
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from agent import ResetRequest, UserContent, store, stream_answer
+from documents import MAX_UPLOAD_BYTES, DocumentError, extract_text
 
 
 @asynccontextmanager
@@ -174,3 +175,52 @@ def upsert_wiki(page: WikiPage):
         source=page.source,
         supersedes=page.supersedes,
     )
+
+
+# ---------------------------------------------------------------- 上传文档（简历 / 简介）
+
+
+@app.post("/api/documents")
+async def upload_document(file: UploadFile = File(...), session_id: str = Form("")):
+    """接收 PDF、DOCX、TXT、Markdown，抽出文字挂到当前会话上，下一轮对话自动带上。"""
+    if not session_id.strip():
+        raise HTTPException(status_code=400, detail="缺少 session_id")
+
+    # 多读一个字节就能判断是否超限，不用把超大文件整个读进内存
+    data = await file.read(MAX_UPLOAD_BYTES + 1)
+    if len(data) > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"文件超过 {MAX_UPLOAD_BYTES // 1024 // 1024}MB 上限",
+        )
+
+    try:
+        parsed = extract_text(file.filename or "", data)
+    except DocumentError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    document = store.add_document(session_id, parsed["filename"], parsed["text"])
+    document["warnings"] = parsed["warnings"]
+    return {"document": document}
+
+
+@app.get("/api/documents/{session_id}")
+def list_documents(session_id: str):
+    """刷新页面后把已上传的简历列出来（只带预览，不带全文）。"""
+    return {"documents": store.list_documents(session_id)}
+
+
+@app.get("/api/documents/{session_id}/{document_id}")
+def get_document(session_id: str, document_id: int):
+    document = store.get_document(document_id)
+    # 带上 session_id 校验，避免拿到别的会话的简历
+    if document is None or document["session_id"] != session_id:
+        raise HTTPException(status_code=404, detail="document not found")
+    return document
+
+
+@app.delete("/api/documents/{document_id}")
+def delete_document(document_id: int):
+    if not store.delete_document(document_id):
+        raise HTTPException(status_code=404, detail="document not found")
+    return {"ok": True}

@@ -18,8 +18,9 @@ L2 近期对话   messages                     一轮一轮的原文            
 | `messages` | `session_id, role, content, reasoning` | 原文，只追加 |
 | `memory_store` | `scope, kind, content, tags, importance` | L0 / L1 条目 |
 | `wiki_pages` | `path, kind, title, description, body, superseded_by, visible` | 知识页 |
+| `documents` | `session_id, filename, chars, text` | 候选人上传的简历/简介（抽出的纯文本） |
 
-`PRAGMA user_version` 记录结构版本，当前为 2；v1（只有会话两张表）的库打开时自动补建新表。
+`PRAGMA user_version` 记录结构版本，当前为 3；更老版本的库打开时自动补建新表。
 
 ## 写入规则
 
@@ -74,6 +75,20 @@ L2 近期对话   messages                     一轮一轮的原文            
 提炼放在后台任务里：SSE 的 `done` 先发出、连接立刻结束，整理器继续跑；同一会话的下一轮请求
 开始时先 `await` 上一轮的提炼任务，所以"刚说过的事"下一轮一定能检索到，不用等用户多聊一句。
 
+## 简历 / 简介文档（上传）
+
+用户在前端点"上传简历"把 PDF、DOCX（或 TXT/Markdown）发给后端，`documents.py` 抽出纯文本后
+存进 `documents` 表，按 `session_id` 归属。
+
+- 支持后缀：`.pdf`、`.docx`、`.txt`、`.md`；单个文件上限 10MB，抽出文本上限 20 万字符。
+- `.doc` 旧格式无法直接解析，会提示先另存为 `.docx` 或 PDF。
+- PDF 若是扫描件（抽出文字 < 40 字符），接口会带一条 warning 提示换成可复制文字的版本。
+- 同名文件重复上传会覆盖同一条记录；`reset` 新对话时该会话的文档一并删除。
+
+每一轮对话，`agent.py` 会把该会话最近 3 份文档（每份最多 4000 字符、合计最多 12000 字符）
+拼成 `# 候选人上传的文档` 段落放进 system prompt，并提示模型"提问和评价以它为依据，
+不要编造文档里没有的经历"。这段注入不受 `MEMORY_CONTEXT` 开关影响。
+
 ## 接口
 
 | 方法 | 路径 | 说明 |
@@ -85,6 +100,10 @@ L2 近期对话   messages                     一轮一轮的原文            
 | `GET` | `/api/memory/stats` | 各层条数，`by_scope` 的键是 `scope/kind` |
 | `GET` | `/api/wiki`、`/api/wiki/{path}` | 页面列表、单页 |
 | `POST` | `/api/wiki` | 写页；`supersedes` 让旧页 `visible=0` |
+| `POST` | `/api/documents` | 上传简历（multipart：`file` + `session_id`），返回摘要与 warnings |
+| `GET` | `/api/documents/{session_id}` | 该会话的文件列表（含 preview，不含全文） |
+| `GET` | `/api/documents/{session_id}/{document_id}` | 单份文件全文，session 不匹配返回 404 |
+| `DELETE` | `/api/documents/{document_id}` | 删除一份文件（文件本身已不存在时返回 404） |
 
 ## 环境变量
 
@@ -98,7 +117,7 @@ L2 近期对话   messages                     一轮一轮的原文            
 ## 验证
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest -v tests.test_memory
+.\.venv\Scripts\python.exe -m unittest -v tests.test_memory tests.test_documents
 ```
 
 真实链路：启动 uvicorn 后 POST /api 聊两轮，再 `GET /api/memory?scope=user` 看 L0 是否落库，

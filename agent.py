@@ -182,6 +182,17 @@ async def stream_answer(session_id: str, content: str) -> AsyncIterator[dict]:
             f"{context}"
         )
 
+    # 用户上传的简历/简介：整份太长，按预算截断后每轮都带上（不受 MEMORY_CONTEXT 开关影响）
+    documents = store.documents_text(session_id)
+    if documents:
+        system_text = (
+            f"{system_text}\n\n"
+            "# 候选人上传的文档\n"
+            "下面是候选人上传的材料，提问和评价要以它为依据；不要逐字念文档，"
+            "也不要编造文档里没有的经历。\n\n"
+            f"{documents}"
+        )
+
     messages = [
         {"role": "system", "content": system_text},
         *store.history(session_id),

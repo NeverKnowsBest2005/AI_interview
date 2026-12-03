@@ -148,6 +148,48 @@ body {
   gap: 10px;
 }
 
+/* 已上传的简历/简介 */
+.attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 6px 4px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 13px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.chip-remove {
+  padding: 0 6px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.2;
+}
+
+.chip-remove:hover {
+  background: var(--bg);
+  color: var(--text);
+}
+
+.hidden-file {
+  display: none;
+}
+
 textarea {
   width: 100%;
   min-height: 84px;

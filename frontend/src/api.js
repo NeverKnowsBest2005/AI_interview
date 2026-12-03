@@ -63,3 +63,27 @@ export async function resetSession(sessionId) {
     body: JSON.stringify({ session_id: sessionId }),
   });
 }
+
+// 上传简历/简介：浏览器自己带 multipart 边界，不要手动设 Content-Type
+export async function uploadDocument(file, sessionId) {
+  const form = new FormData();
+  form.append("file", file);
+  form.append("session_id", sessionId);
+
+  const resp = await fetch(`${BASE}/documents`, { method: "POST", body: form });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+  return data.document;
+}
+
+export async function fetchDocuments(sessionId) {
+  const resp = await fetch(`${BASE}/documents/${encodeURIComponent(sessionId)}`);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  return resp.json();
+}
+
+export async function deleteDocument(documentId) {
+  const resp = await fetch(`${BASE}/documents/${documentId}`, { method: "DELETE" });
+  if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+  return resp.json();
+}
