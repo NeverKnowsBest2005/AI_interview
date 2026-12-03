@@ -2,6 +2,7 @@
 import { onMounted } from "vue";
 import ChatWindow from "./components/ChatWindow.vue";
 import ChatInput from "./components/ChatInput.vue";
+import CameraPanel from "./components/CameraPanel.vue";
 import { useChat } from "./composables/useChat";
 
 const {
@@ -30,6 +31,8 @@ onMounted(load);
       </div>
       <button class="ghost" @click="reset">新对话</button>
     </header>
+
+    <CameraPanel />
 
     <ChatWindow :messages="messages" />
 

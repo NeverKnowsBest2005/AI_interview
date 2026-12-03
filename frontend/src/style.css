@@ -1,4 +1,4 @@
-:root {
+﻿:root {
   color-scheme: light dark;
 
   --bg: #f6f7f9;
@@ -256,6 +256,77 @@ button.ghost {
   font-size: 12px;
 }
 
+/* 摄像头 */
+.camera {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.camera.is-ready {
+  border-color: var(--accent);
+}
+
+.camera-video {
+  width: 148px;
+  aspect-ratio: 16 / 9;
+  flex: none;
+  border-radius: 8px;
+  background: #000;
+  object-fit: cover;
+  transform: scaleX(-1); /* 镜像显示，自己看着自然 */
+}
+
+.camera-video.hidden {
+  display: none;
+}
+
+.camera-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.camera-title {
+  margin: 0 0 2px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.camera-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-left: 6px;
+  border-radius: 50%;
+  background: var(--border);
+  vertical-align: middle;
+}
+
+.camera-dot.on {
+  background: #22c55e;
+  box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.18);
+}
+
+.camera-msg,
+.camera-error {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.camera-error {
+  color: #ef4444;
+}
+
+.camera-actions {
+  flex: none;
+}
+
 @media (max-width: 600px) {
   .app {
     padding: 12px;
@@ -264,4 +335,13 @@ button.ghost {
   .bubble {
     max-width: 88%;
   }
+
+  .camera {
+    flex-wrap: wrap;
+  }
+
+  .camera-video {
+    width: 100%;
+  }
 }
+
