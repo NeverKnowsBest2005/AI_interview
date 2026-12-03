@@ -1,5 +1,6 @@
 import asyncio
 import os
+from datetime import datetime, timezone
 from typing import AsyncIterator
 
 import anyio
@@ -7,6 +8,7 @@ from openai import AsyncOpenAI
 from dotenv import load_dotenv
 from pydantic import BaseModel
 
+import params as params_mod
 from memory import (  # noqa: F401  兼容旧引用 agent.MAX_HISTORY_MESSAGES
     MAX_HISTORY_MESSAGES,
     MEMORY_KINDS,
@@ -34,6 +36,18 @@ with open(system_prompt_path, "r", encoding="UTF-8") as f:
     system_prompt = f.read()
 
 
+# system_prompt.txt 本身用了不少 Markdown（**加粗**、表格），模型会跟着照抄。
+# 前端虽然会把 ** 渲染掉，但面试对话里纯文本更自然，这里统一压一下输出格式。
+_FORMAT_RULE = """
+
+# 输出格式要求
+- 用中文口语化的纯文本回答，像面对面说话。
+- 不要使用 Markdown：不要 **加粗**、不要 # 标题、不要表格、不要 ```代码块、不要 [文字](链接)。
+- 需要分点时用「1. 2. 3.」或「- 」开头，每条一句话；不要用星号强调。
+- 不要输出思考过程、内部标签或"（思考中）"之类的内容。
+"""
+
+
 # 会话记忆：存在 SQLite 里（见 memory.py），进程重启后历史不会丢。
 # 接口和之前的内存版一致：history / append_turn / reset。
 store = MemoryStore()
@@ -42,6 +56,9 @@ store = MemoryStore()
 MEMORY_CONTEXT_ENABLED = os.environ.get("MEMORY_CONTEXT", "1") not in {"0", "false", "False"}
 MEMORY_AUTO_EXTRACT = os.environ.get("MEMORY_AUTO_EXTRACT", "1") not in {"0", "false", "False"}
 MEMORY_WIKI_AUTO = os.environ.get("MEMORY_WIKI_AUTO", "1") not in {"0", "false", "False"}
+
+# 基准面试时长（分钟）；行为参数只在这个数上做增减
+BASE_MINUTES = int(os.environ.get("INTERVIEW_MINUTES", "30"))
 
 
 _MEMORY_SYSTEM = """你是面试助手的记忆整理器。读一轮对话，提炼值得以后记住的信息。
@@ -60,6 +77,7 @@ _MEMORY_SYSTEM = """你是面试助手的记忆整理器。读一轮对话，提
   project：当前面试/项目里的进展（已确认的决定、待办、还没解决的问题）。
 - 一条只说一件事，50 字以内；不记寒暄、不记助手自己的输出、不记临时的语气词。
 - 没有值得记的内容就返回 {"memories": [], "wiki": []}；宁缺毋滥，memories 最多 5 条。
+- signals 只在用户消息里点名要求观察指标时才输出：键名照抄要求的指标，值 0-100，越高表示该特质越强；看不出来就省略这个键，不要瞎猜。
 - 输入里会给出"已知记忆"。已经记过的内容不要换个说法重复输出；只有信息更新或补充了细节时才写新条目。
 - wiki 只在出现"以后还能复用的结论/方法论/方案对比"时才写，最多 1 条，body 不超过 400 字；
   普通闲聊、单次问答不建页。path 用命名空间：topic/、entity/、decision/、comparison/、overview/。
@@ -79,9 +97,20 @@ async def remember_turn(session_id: str, question: str, answer: str) -> None:
         f"- [{item['scope']}/{item['kind']}] {item['content']}" for item in known[:12]
     ) or "（空）"
 
+    # 行为参数：顺手让模型观察本轮信号（耐心、表达、节奏），服务端据此微调时长
+    behavior_params = store.list_params(kind="behavior", enabled_only=True)
+    metrics = params_mod.signals_of(behavior_params)
+    signal_note = ""
+    if metrics:
+        example = ", ".join(f'"{metric}": 0-100' for metric in metrics)
+        signal_note = (
+            f"\n\n另外请顺手评估候选人本轮的观察指标 {{{example}}}，"
+            "把结果放在同一个 JSON 的 signals 字段里；这一轮看不出来的键直接省略。"
+        )
+
     data = await chat_json(
         _MEMORY_SYSTEM,
-        f"已知记忆：\n{known_text}\n\n本轮对话：\n用户：{question}\n助手：{answer}",
+        f"已知记忆：\n{known_text}\n\n本轮对话：\n用户：{question}\n助手：{answer}{signal_note}",
         temperature=0.1,
     )
 
@@ -118,8 +147,62 @@ async def remember_turn(session_id: str, question: str, answer: str) -> None:
                 source="auto",
             )
 
+    if metrics:
+        _apply_signals(session_id, behavior_params, data.get("signals"))
+
 
 _client = None
+
+
+def _apply_signals(session_id: str, behavior_params: list[dict], raw: object) -> dict | None:
+    """把模型观察到的信号套到行为参数上，算出这场面试的时长预算并落库。"""
+    if not isinstance(raw, dict):
+        return None
+
+    signals: dict[str, int] = {}
+    for metric in params_mod.signals_of(behavior_params):
+        try:
+            value = int(float(raw.get(metric)))  # type: ignore[union-attr]
+        except (TypeError, ValueError):
+            continue
+        signals[metric] = max(0, min(100, value))
+    if not signals:
+        return None
+
+    previous = store.get_budget(session_id)
+    base = previous["base_minutes"] if previous else BASE_MINUTES
+    result = params_mod.apply_rules(store.list_params(enabled_only=True), signals, base)
+    store.set_budget(session_id, result["base_minutes"], result["budget_minutes"], result["applied"])
+    return result
+
+
+def _progress_text(session_id: str) -> str:
+    """告诉模型这场面试还剩多少时间，以及时长为什么被调整过。"""
+    session = store.get_session(session_id)
+    if not session:
+        return ""
+
+    budget = store.get_budget(session_id)
+    planned = int(budget["budget_minutes"]) if budget else BASE_MINUTES
+    try:
+        started = datetime.strptime(session["created_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    except (KeyError, TypeError, ValueError):
+        return ""
+
+    elapsed = max(0, int((datetime.now(timezone.utc) - started).total_seconds() // 60))
+    remaining = max(1, planned - elapsed)
+    lines = [
+        "# 面试进度",
+        f"本场计划约 {planned} 分钟（基准 {BASE_MINUTES} 分钟），已进行 {elapsed} 分钟，剩余约 {remaining} 分钟。",
+    ]
+    applied = (budget or {}).get("applied") or []
+    reasons = "；".join(
+        f"{row.get('label')}（观察 {row.get('signal')}）{row.get('note')}" for row in applied if row.get("note")
+    )
+    if reasons:
+        lines.append(f"时长调整依据：{reasons}。这些是服务端按人工参数自动加的，不要向候选人解释机制。")
+    lines.append("剩余时间不多时优先收尾：总结这轮表现、把提问机会留给候选人，不要开新话题。")
+    return "\n".join(lines)
 
 
 async def _extract_memory(session_id: str, question: str, answer: str) -> None:
@@ -172,10 +255,10 @@ async def stream_answer(session_id: str, content: str) -> AsyncIterator[dict]:
 
     # 先按本轮问题检索记忆，把 L0/L1/知识页/L2 拼成一段，追在人设后面
     context = store.build_context(session_id, content) if MEMORY_CONTEXT_ENABLED else ""
-    system_text = system_prompt
+    system_text = system_prompt + _FORMAT_RULE
     if context:
         system_text = (
-            f"{system_prompt}\n\n"
+            f"{system_text}\n\n"
             "# 记忆上下文\n"
             "以下是服务端从长期记忆和知识页里检索到的内容，回答时参考；"
             "不要逐条复述，也不要提及“记忆库”这类内部机制。\n\n"
@@ -193,12 +276,21 @@ async def stream_answer(session_id: str, content: str) -> AsyncIterator[dict]:
             f"{documents}"
         )
 
+    # 人工配置的面试参数：评分维度权重 + 行为调节规则
+    param_brief = params_mod.build_brief(store.list_params(enabled_only=True), BASE_MINUTES)
+    if param_brief:
+        system_text = f"{system_text}\n\n{param_brief}"
+
+    # 这场面试还剩多少时间（行为参数可能已经把预算调过）
+    progress = _progress_text(session_id)
+    if progress:
+        system_text = f"{system_text}\n\n{progress}"
+
     messages = [
         {"role": "system", "content": system_text},
         *store.history(session_id),
         {"role": "user", "content": content},
     ]
-
     response = await get_client().chat.completions.create(
         model="deepseek-flash",
         messages=messages,
@@ -249,3 +341,4 @@ async def stream_answer(session_id: str, content: str) -> AsyncIterator[dict]:
             _background_tasks.add(task)
             _pending_memory[session_id] = task
             task.add_done_callback(_forget_task)
+

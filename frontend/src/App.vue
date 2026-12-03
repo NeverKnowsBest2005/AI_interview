@@ -1,8 +1,9 @@
 <script setup>
-import { onMounted } from "vue";
+import { onMounted, ref } from "vue";
 import ChatWindow from "./components/ChatWindow.vue";
 import ChatInput from "./components/ChatInput.vue";
 import CameraPanel from "./components/CameraPanel.vue";
+import ParamsPanel from "./components/ParamsPanel.vue";
 import { useChat } from "./composables/useChat";
 
 const {
@@ -19,6 +20,8 @@ const {
   removeAttachment,
 } = useChat();
 
+const showParams = ref(false);
+
 onMounted(load);
 </script>
 
@@ -29,7 +32,10 @@ onMounted(load);
         <h1>AI 面试官</h1>
         <p class="subtitle">上传简历 · 模拟面试 · 多轮追问</p>
       </div>
-      <button class="ghost" @click="reset">新对话</button>
+      <div class="header-actions">
+        <button class="ghost" @click="showParams = true">面试参数</button>
+        <button class="ghost" @click="reset">新对话</button>
+      </div>
     </header>
 
     <CameraPanel />
@@ -46,5 +52,7 @@ onMounted(load);
       @upload="upload"
       @remove-attachment="removeAttachment"
     />
+
+    <ParamsPanel v-if="showParams" @close="showParams = false" />
   </div>
 </template>

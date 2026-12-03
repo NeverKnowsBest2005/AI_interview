@@ -105,8 +105,71 @@ body {
 }
 
 .text {
-  white-space: pre-wrap;
   word-break: break-word;
+}
+
+/* 渲染后的 Markdown 片段 */
+.text p,
+.text li,
+.text blockquote {
+  white-space: pre-wrap;
+}
+
+.text p {
+  margin: 0 0 8px;
+}
+
+.text p:last-child {
+  margin-bottom: 0;
+}
+
+.text ul,
+.text ol {
+  margin: 4px 0 8px;
+  padding-left: 1.4em;
+}
+
+.text li {
+  margin: 2px 0;
+}
+
+.text h4,
+.text h5,
+.text h6 {
+  margin: 10px 0 6px;
+  font-size: 14px;
+}
+
+.text code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--bg);
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 13px;
+}
+
+.text pre {
+  margin: 6px 0;
+  padding: 10px;
+  overflow: auto;
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.text pre code {
+  padding: 0;
+  background: transparent;
+}
+
+.text blockquote {
+  margin: 6px 0;
+  padding-left: 10px;
+  border-left: 3px solid var(--border);
+  color: var(--muted);
+}
+
+.text strong {
+  font-weight: 600;
 }
 
 .bubble.streaming .text::after {
@@ -343,5 +406,260 @@ button.ghost {
   .camera-video {
     width: 100%;
   }
+}
+
+
+/* ---------------- 面试参数面板 ---------------- */
+
+.header-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.params-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 40px 16px;
+  background: rgba(15, 18, 22, 0.45);
+  overflow-y: auto;
+}
+
+.params-panel {
+  width: min(760px, 100%);
+  padding: 22px 24px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--panel);
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.25);
+}
+
+.params-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 16px;
+}
+
+.params-head h2 {
+  margin: 0 0 4px;
+  font-size: 18px;
+}
+
+.params-sub {
+  margin: 0;
+  max-width: 460px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.params-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  white-space: nowrap;
+}
+
+.params-total {
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.params-section {
+  margin: 20px 0 4px;
+  font-size: 14px;
+}
+
+.params-total em {
+  font-style: normal;
+  font-weight: 500;
+  opacity: 0.75;
+}
+
+.params-hint {
+  margin: 0 0 8px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.params-error {
+  margin: 12px 0 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, #dc2626 12%, transparent);
+  color: #dc2626;
+  font-size: 12px;
+}
+
+.params-empty {
+  margin: 16px 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.params-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.param-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.param-row.off {
+  opacity: 0.55;
+}
+
+.param-main {
+  min-width: 0;
+}
+
+.param-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.param-tag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--muted) 18%, transparent);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.param-tag.custom {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+
+.param-share {
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.param-desc,
+.param-rules {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.param-rules {
+  color: color-mix(in srgb, var(--text) 65%, var(--muted));
+}
+
+.param-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.param-range {
+  width: 96px;
+  accent-color: var(--accent);
+}
+
+.param-number {
+  width: 56px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font-size: 12px;
+  text-align: center;
+}
+
+button.ghost.small {
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+button.ghost.danger,
+button.danger {
+  color: #dc2626;
+}
+
+.params-actions {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.param-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 12px;
+  padding: 14px;
+  border: 1px dashed var(--border);
+  border-radius: 12px;
+}
+
+.param-form-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.param-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.param-form-wide {
+  width: 100%;
+}
+
+.param-form input,
+.param-form select,
+.param-form textarea {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+
+.param-form textarea {
+  resize: vertical;
+}
+
+.param-form button.primary {
+  align-self: flex-start;
 }
 

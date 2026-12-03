@@ -1,4 +1,4 @@
-import json
+﻿import json
 from contextlib import asynccontextmanager
 from uuid import uuid4
 
@@ -9,6 +9,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from agent import ResetRequest, UserContent, store, stream_answer
+import params as params_mod
 from documents import MAX_UPLOAD_BYTES, DocumentError, extract_text
 
 
@@ -24,6 +25,8 @@ app = FastAPI(lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    # vite preview / 换端口调试时也放行本机任意端口
+    allow_origin_regex=r"http://(localhost|127\.0\.0\.1):\d+",
     allow_methods=["*"], allow_headers=["*"],
 )
 
@@ -224,3 +227,112 @@ def delete_document(document_id: int):
     if not store.delete_document(document_id):
         raise HTTPException(status_code=404, detail="document not found")
     return {"ok": True}
+
+# ---------------------------------------------------------------- 面试参数（人工可调）
+
+class ParamIn(BaseModel):
+    label: str
+    kind: str = "dimension"
+    key: str = ""
+    description: str = ""
+    weight: int = 0
+    config: dict | None = None
+    enabled: bool = True
+
+
+class ParamPatch(BaseModel):
+    label: str | None = None
+    description: str | None = None
+    weight: int | None = None
+    config: dict | None = None
+    enabled: bool | None = None
+
+
+class WeightsIn(BaseModel):
+    weights: dict[int, int]
+
+
+class PreviewIn(BaseModel):
+    base_minutes: int = 30
+    signals: dict[str, float] = {}
+
+
+def _params_view(rows: list[dict]) -> dict:
+    normalized = params_mod.normalize_weights(rows)
+    share = {row["id"]: row.get("normalized") for row in normalized if row["kind"] == "dimension"}
+    view = []
+    for row in rows:
+        item = dict(row)
+        item["normalized"] = share.get(row["id"])
+        view.append(item)
+    return {
+        "params": view,
+        "weight_total": params_mod.weight_total(rows),
+        "signals": params_mod.signals_of(rows),
+    }
+
+
+@app.get("/api/params")
+def list_params(kind: str | None = None):
+    """面试参数列表：dimension 是评分维度，behavior 是行为调节。"""
+    return _params_view(store.list_params(kind=kind))
+
+
+@app.post("/api/params")
+def create_param(item: ParamIn):
+    try:
+        fields = params_mod.validate(item.model_dump(), existing=store.list_params())
+        return store.add_param(fields)
+    except params_mod.ParamError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.patch("/api/params/{param_id}")
+def update_param(param_id: int, item: ParamPatch):
+    if store.get_param(param_id) is None:
+        raise HTTPException(status_code=404, detail="param not found")
+    payload = {key: value for key, value in item.model_dump().items() if value is not None}
+    try:
+        if "weight" in payload:
+            payload["weight"] = max(0, min(100, int(payload["weight"])))
+        if "label" in payload and not str(payload["label"]).strip():
+            raise params_mod.ParamError("label 不能为空")
+        if "config" in payload:
+            payload["config"] = params_mod.validate(
+                {"label": payload.get("label") or "x", "kind": "behavior", "config": payload["config"]},
+                existing=[],
+            )["config"]
+        return store.update_param(param_id, payload)
+    except (params_mod.ParamError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/params/{param_id}")
+def delete_param(param_id: int):
+    try:
+        if not store.delete_param(param_id):
+            raise HTTPException(status_code=404, detail="param not found")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True}
+
+
+@app.put("/api/params/weights")
+def save_weights(item: WeightsIn):
+    """批量保存拖动的权重；只影响 dimension。"""
+    return _params_view(store.set_weights(item.weights))
+
+
+@app.post("/api/params/reset")
+def reset_params():
+    return _params_view(store.reset_params())
+
+
+@app.post("/api/params/preview")
+def preview_budget(item: PreviewIn):
+    """给一组观察信号，算出这场面试的时长预算，前端用来解释规则效果。"""
+    rows = store.list_params(enabled_only=True)
+    result = params_mod.apply_rules(rows, item.signals, item.base_minutes)
+    result["brief"] = params_mod.build_brief(rows, item.base_minutes)
+    return result
+

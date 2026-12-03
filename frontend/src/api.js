@@ -1,5 +1,6 @@
-// 后端地址，和 uvicorn 启动的端口保持一致
-const BASE = "http://127.0.0.1:8000/api";
+// 后端地址，默认和 uvicorn 的 8000 端口对应；需要连别的实例时用 VITE_API_BASE 覆盖
+const API_ROOT = import.meta.env.VITE_API_BASE || "http://127.0.0.1:8000";
+const BASE = `${API_ROOT.replace(/\/+$/, "")}/api`;
 
 // 把 SSE 流拆成一个个事件对象，调用方用 for await 逐条消费
 export async function* streamChat({ content, sessionId, signal }) {
@@ -86,4 +87,40 @@ export async function deleteDocument(documentId) {
   const resp = await fetch(`${BASE}/documents/${documentId}`, { method: "DELETE" });
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
   return resp.json();
+}
+
+// ---------------------------------------------------------------- 面试参数
+
+async function request(path, options = {}) {
+  const resp = await fetch(`${BASE}${path}`, {
+    headers: { "Content-Type": "application/json" },
+    ...options,
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data.detail || `HTTP ${resp.status}`);
+  return data;
+}
+
+export function fetchParams() {
+  return request("/params");
+}
+
+export function createParam(payload) {
+  return request("/params", { method: "POST", body: JSON.stringify(payload) });
+}
+
+export function updateParam(paramId, payload) {
+  return request(`/params/${paramId}`, { method: "PATCH", body: JSON.stringify(payload) });
+}
+
+export function deleteParam(paramId) {
+  return request(`/params/${paramId}`, { method: "DELETE" });
+}
+
+export function saveWeights(weights) {
+  return request("/params/weights", { method: "PUT", body: JSON.stringify({ weights }) });
+}
+
+export function resetParams() {
+  return request("/params/reset", { method: "POST" });
 }

@@ -1,7 +1,13 @@
 <script setup>
-defineProps({
+import { computed } from "vue";
+import { renderMarkdown } from "../utils/markdown";
+
+const props = defineProps({
   message: { type: Object, required: true },
 });
+
+// 模型偶尔会带 ** 或列表标记，这里统一渲染成 HTML，气泡里不再出现原始符号
+const html = computed(() => renderMarkdown(props.message.content));
 </script>
 
 <template>
@@ -11,7 +17,7 @@ defineProps({
         <summary>思考过程</summary>
         <pre>{{ message.reasoning }}</pre>
       </details>
-      <span class="text">{{ message.content }}</span>
+      <div class="text" v-html="html"></div>
     </div>
   </div>
 </template>

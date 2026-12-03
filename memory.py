@@ -27,6 +27,7 @@
 - 数据库默认落在 <项目根>/data/memory.db，可用环境变量 MEMORY_DB_PATH 覆盖。
 """
 
+import json
 import math
 import os
 import re
@@ -41,7 +42,7 @@ from typing import Any, Iterable
 MAX_HISTORY_MESSAGES = 40
 
 # 表结构版本，存在 SQLite 的 PRAGMA user_version 里；改表结构时 +1 并加迁移
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # 各层注入 system prompt 的字符预算
 CONTEXT_BUDGETS = {"L0": 2500, "L1": 1500, "wiki": 1200, "L2": 1000}
@@ -122,6 +123,33 @@ CREATE INDEX IF NOT EXISTS idx_documents_session ON documents (session_id, updat
 CREATE UNIQUE INDEX IF NOT EXISTS idx_documents_name ON documents (session_id, filename);
 """
 
+# v4：面试参数（评分维度 / 行为调节）与每场面试的时长预算
+_V4_SCHEMA = """
+CREATE TABLE IF NOT EXISTS interview_params (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    key         TEXT NOT NULL UNIQUE,
+    kind        TEXT NOT NULL CHECK (kind IN ('dimension', 'behavior')),
+    label       TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    weight      INTEGER NOT NULL DEFAULT 0,
+    config      TEXT NOT NULL DEFAULT '{}',
+    enabled     INTEGER NOT NULL DEFAULT 1,
+    builtin     INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_params_kind ON interview_params (kind, enabled);
+
+CREATE TABLE IF NOT EXISTS session_budget (
+    session_id     TEXT PRIMARY KEY,
+    base_minutes   INTEGER NOT NULL DEFAULT 30,
+    budget_minutes INTEGER NOT NULL DEFAULT 30,
+    applied        TEXT NOT NULL DEFAULT '[]',
+    updated_at     TEXT NOT NULL
+);
+"""
+
 
 def resolve_db_path(path: str | os.PathLike[str] | None = None) -> Path:
     """优先用显式传入的路径，其次环境变量，最后落到项目下的 data/memory.db。"""
@@ -145,6 +173,17 @@ def _clean(text: Any, limit: int = 2000) -> str:
     """记忆正文压成一行、去掉多余空白，超长截断。"""
     value = " ".join(str(text or "").split())
     return value if len(value) <= limit else value[: limit - 1] + "…"
+
+
+def _json_dumps(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _json_loads(text: str) -> Any:
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        raise ValueError("invalid json") from None
 
 
 # ---------------------------------------------------------------- 检索基础
@@ -258,19 +297,191 @@ class MemoryStore:
     # ---------- 建表 / 迁移 ----------
 
     def _migrate(self) -> None:
+        """确保所有版本的建表语句都跑过。
+
+        以前用 user_version 做“跳过已迁移版本”的优化，结果一旦某次建表中途失败、
+        version 又被提前写成新值，库就会永久缺表。这些语句都是 IF NOT EXISTS，
+        每次都执行一遍最省心（5 张表，毫秒级）。
+        """
         with self._lock:
-            version = self._conn.execute("PRAGMA user_version").fetchone()[0]
-            if version >= SCHEMA_VERSION:
-                return
-            if version < 1:
-                self._conn.executescript(_V1_SCHEMA)
-            if version < 2:
-                self._conn.executescript(_V2_SCHEMA)
-            if version < 3:
-                self._conn.executescript(_V3_SCHEMA)
+            self._conn.executescript(_V1_SCHEMA)
+            self._conn.executescript(_V2_SCHEMA)
+            self._conn.executescript(_V3_SCHEMA)
+            self._conn.executescript(_V4_SCHEMA)
+            self._seed_params()
             # PRAGMA 不能参数化；SCHEMA_VERSION 是模块内常量，不存在注入
             self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             self._conn.commit()
+
+    # ---------- 面试参数 ----------
+
+    def _seed_params(self) -> None:
+        """首次建库时写入内置参数；用户删掉的默认项不会被重复塞回来。"""
+        from params import DEFAULT_PARAMS  # 局部导入：params 不依赖 memory，避免循环引用
+
+        now = _now()
+        for item in DEFAULT_PARAMS:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO interview_params "
+                "(key, kind, label, description, weight, config, enabled, builtin, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?, ?)",
+                (
+                    item["key"],
+                    item["kind"],
+                    item["label"],
+                    item["description"],
+                    item["weight"],
+                    _json_dumps(item["config"]),
+                    now,
+                    now,
+                ),
+            )
+
+    @staticmethod
+    def _param_row(row: sqlite3.Row | None) -> dict | None:
+        if row is None:
+            return None
+        item = dict(row)
+        try:
+            item["config"] = _json_loads(item.get("config") or "{}")
+        except ValueError:
+            item["config"] = {}
+        item["enabled"] = bool(item.get("enabled", 1))
+        item["builtin"] = bool(item.get("builtin", 0))
+        return item
+
+    def list_params(self, kind: str | None = None, *, enabled_only: bool = False) -> list[dict]:
+        sql = "SELECT * FROM interview_params"
+        clauses: list[str] = []
+        args: list[Any] = []
+        if kind:
+            clauses.append("kind = ?")
+            args.append(kind)
+        if enabled_only:
+            clauses.append("enabled = 1")
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY kind = 'dimension' DESC, id ASC"
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
+        return [self._param_row(row) for row in rows]
+
+    def get_param(self, param_id: int) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM interview_params WHERE id = ?", (param_id,)
+            ).fetchone()
+        return self._param_row(row)
+
+    def add_param(self, fields: dict) -> dict:
+        now = _now()
+        with self._lock, self._conn:
+            cursor = self._conn.execute(
+                "INSERT INTO interview_params "
+                "(key, kind, label, description, weight, config, enabled, builtin, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+                (
+                    fields["key"],
+                    fields["kind"],
+                    fields["label"],
+                    fields.get("description", ""),
+                    int(fields.get("weight") or 0),
+                    _json_dumps(fields.get("config") or {}),
+                    1 if fields.get("enabled", True) else 0,
+                    now,
+                    now,
+                ),
+            )
+            param_id = int(cursor.lastrowid)
+        return self.get_param(param_id)  # type: ignore[return-value]
+
+    def update_param(self, param_id: int, fields: dict) -> dict | None:
+        allowed = {"label", "description", "weight", "config", "enabled"}
+        updates = {key: value for key, value in fields.items() if key in allowed}
+        if not updates:
+            return self.get_param(param_id)
+        if "config" in updates:
+            updates["config"] = _json_dumps(updates["config"] or {})
+        if "enabled" in updates:
+            updates["enabled"] = 1 if updates["enabled"] else 0
+        updates["updated_at"] = _now()
+
+        columns = ", ".join(f"{key} = ?" for key in updates)
+        with self._lock, self._conn:
+            self._conn.execute(
+                f"UPDATE interview_params SET {columns} WHERE id = ?",
+                (*updates.values(), param_id),
+            )
+        return self.get_param(param_id)
+
+    def delete_param(self, param_id: int) -> bool:
+        """删除自定义参数；内置参数只允许停用，删了会让默认配置变形。"""
+        with self._lock, self._conn:
+            row = self._conn.execute(
+                "SELECT builtin FROM interview_params WHERE id = ?", (param_id,)
+            ).fetchone()
+            if row is None:
+                return False
+            if row["builtin"]:
+                raise ValueError("内置参数不能删除，可以停用")
+            self._conn.execute("DELETE FROM interview_params WHERE id = ?", (param_id,))
+        return True
+
+    def set_weights(self, weights: dict[int, int]) -> list[dict]:
+        """批量改权重，前端拖动滑杆后一次性提交。"""
+        now = _now()
+        with self._lock, self._conn:
+            for param_id, weight in weights.items():
+                self._conn.execute(
+                    "UPDATE interview_params SET weight = ?, updated_at = ? "
+                    "WHERE id = ? AND kind = 'dimension'",
+                    (max(0, min(100, int(weight))), now, int(param_id)),
+                )
+        return self.list_params()
+
+    def reset_params(self) -> list[dict]:
+        """删除全部参数并恢复内置默认值。"""
+        with self._lock, self._conn:
+            self._conn.execute("DELETE FROM interview_params")
+            self._seed_params()
+        return self.list_params()
+
+    # ---------- 面试时长预算 ----------
+
+    def get_budget(self, session_id: str) -> dict | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM session_budget WHERE session_id = ?", (session_id,)
+            ).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        try:
+            item["applied"] = _json_loads(item.get("applied") or "[]")
+        except ValueError:
+            item["applied"] = []
+        return item
+
+    def set_budget(
+        self,
+        session_id: str,
+        base_minutes: int,
+        budget_minutes: int,
+        applied: list[dict] | None = None,
+    ) -> dict:
+        now = _now()
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO session_budget (session_id, base_minutes, budget_minutes, applied, updated_at) "
+                "VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(session_id) DO UPDATE SET "
+                "  base_minutes = excluded.base_minutes, "
+                "  budget_minutes = excluded.budget_minutes, "
+                "  applied = excluded.applied, "
+                "  updated_at = excluded.updated_at",
+                (session_id, int(base_minutes), int(budget_minutes), _json_dumps(applied or []), now),
+            )
+        return self.get_budget(session_id)  # type: ignore[return-value]
 
     # ---------- 会话：写 ----------
 
@@ -320,6 +531,7 @@ class MemoryStore:
                 "DELETE FROM messages WHERE session_id = ?", (session_id,)
             ).rowcount
             self._conn.execute("DELETE FROM documents WHERE session_id = ?", (session_id,))
+            self._conn.execute("DELETE FROM session_budget WHERE session_id = ?", (session_id,))
             self._conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
         return deleted
 
@@ -497,12 +709,14 @@ class MemoryStore:
             sessions = self._conn.execute("SELECT COUNT(*) AS n FROM sessions").fetchone()["n"]
             messages = self._conn.execute("SELECT COUNT(*) AS n FROM messages").fetchone()["n"]
             documents = self._conn.execute("SELECT COUNT(*) AS n FROM documents").fetchone()["n"]
+            params = self._conn.execute("SELECT COUNT(*) AS n FROM interview_params").fetchone()["n"]
         return {
             "sessions": sessions,
             "messages": messages,
             "memories": total,
             "wiki_visible": wiki,
             "documents": documents,
+            "params": params,
             # JSON 的 key 只能是字符串，元组键会让 FastAPI 序列化时炸 unhashable list
             "by_scope": {f"{row['scope']}/{row['kind']}": row["n"] for row in memories},
         }
@@ -783,3 +997,4 @@ class MemoryStore:
 
     def __exit__(self, *exc_info: object) -> None:
         self.close()
+
